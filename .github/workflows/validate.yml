@@ -1,0 +1,181 @@
+name: Validate
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    env:
+      TEST_NODE_VERSION: v21.2.0
+    steps:
+      - name: Checkout repository
+        if: ${{ !env.ACT }}
+        uses: actions/checkout@v4
+
+      - name: Install fish
+        run: |
+          SUDO=
+          command -v sudo >/dev/null 2>&1 && SUDO=sudo
+
+          $SUDO apt-get update
+          $SUDO apt-get install -y fish curl ca-certificates
+
+      - name: Validate plugin against latest nvm.fish
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          fail() {
+            printf 'ERROR: %s\n' "$1" >&2
+            exit 1
+          }
+
+          assert_eq() {
+            local expected="$1"
+            local actual="$2"
+            local message="$3"
+
+            if [[ "$actual" != "$expected" ]]; then
+              fail "$message (expected '$expected', got '$actual')"
+            fi
+          }
+
+          assert_contains() {
+            local haystack="$1"
+            local needle="$2"
+            local message="$3"
+
+            if [[ "$haystack" != *"$needle"* ]]; then
+              fail "$message (expected to find '$needle')"
+            fi
+          }
+
+          fish_eval() {
+            local script
+            script="$(cat)"
+            fish -c "$script"
+          }
+
+          fish_eval_i() {
+            local script
+            script="$(cat)"
+            fish -i -c "$script"
+          }
+
+          REPO_ROOT="$PWD"
+          TMP_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$TMP_ROOT"' EXIT
+
+          export HOME="$TMP_ROOT/home"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          export TERM=xterm
+
+          mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
+
+          FISHER_BOOTSTRAP="$TMP_ROOT/fisher.fish"
+          curl -fsSL \
+            https://raw.githubusercontent.com/jorgebucaran/fisher/main/functions/fisher.fish \
+            -o "$FISHER_BOOTSTRAP"
+
+          fish_eval <<EOF
+          source '$FISHER_BOOTSTRAP'
+          fisher install jorgebucaran/fisher
+          fisher install jorgebucaran/nvm.fish '$REPO_ROOT'
+          EOF
+
+          noninteractive_hook_status="$(fish_eval <<'EOF'
+          functions -q __nvm_auto_use_on_pwd
+          echo $status
+          EOF
+          )"
+          assert_eq "1" "$noninteractive_hook_status" \
+            "Hook should not be defined in non-interactive fish"
+
+          interactive_hook_status="$(fish_eval_i <<'EOF'
+          functions -q __nvm_auto_use_on_pwd
+          echo $status
+          EOF
+          )"
+          assert_eq "0" "$interactive_hook_status" \
+            "Hook should be defined in interactive fish"
+
+          interactive_var_status="$(fish_eval_i <<'EOF'
+          set -q nvm_auto_use_enabled
+          echo $status
+          EOF
+          )"
+          assert_eq "0" "$interactive_var_status" \
+            "Plugin defaults should be loaded in interactive fish"
+
+          fish_eval <<EOF
+          nvm install $TEST_NODE_VERSION >/dev/null
+          EOF
+
+          PROJECT_OK="$TMP_ROOT/project-ok"
+          mkdir -p "$PROJECT_OK"
+          printf '%s\n' "$TEST_NODE_VERSION" > "$PROJECT_OK/.nvmrc"
+
+          activation_output="$(fish_eval_i <<EOF
+          cd "$PROJECT_OK"
+          printf 'current=%s\n' (nvm current)
+          printf 'node=%s\n' (command -s node)
+          printf 'npm=%s\n' (command -s npm)
+          EOF
+          )"
+          assert_contains "$activation_output" "current=$TEST_NODE_VERSION" \
+            "Managed project should activate the requested Node version"
+          assert_contains "$activation_output" "node=$XDG_DATA_HOME/nvm/$TEST_NODE_VERSION/bin/node" \
+            "Managed project should use node from nvm.fish"
+          assert_contains "$activation_output" "npm=$XDG_DATA_HOME/nvm/$TEST_NODE_VERSION/bin/npm" \
+            "Managed project should use npm from nvm.fish"
+
+          startup_output="$(fish_eval_i <<EOF
+          cd "$PROJECT_OK"
+          printf 'current=%s\n' (nvm current)
+          EOF
+          )"
+          assert_contains "$startup_output" "current=$TEST_NODE_VERSION" \
+            "Interactive shell starting inside a managed project should auto-activate Node"
+
+          repeat_output="$(fish_eval_i <<EOF
+          cd "$PROJECT_OK"
+          emit fish_prompt
+          cd "$TMP_ROOT"
+          emit fish_prompt
+          cd "$PROJECT_OK"
+          emit fish_prompt
+          printf 'current=%s\n' (nvm current)
+          printf 'npm=%s\n' (command -s npm)
+          EOF
+          )"
+          assert_contains "$repeat_output" "current=$TEST_NODE_VERSION" \
+            "Re-entering a managed project should reactivate the requested Node version"
+          assert_contains "$repeat_output" "npm=$XDG_DATA_HOME/nvm/$TEST_NODE_VERSION/bin/npm" \
+            "Re-entering a managed project should restore npm from nvm.fish"
+
+          PROJECT_MISSING="$TMP_ROOT/project-missing"
+          mkdir -p "$PROJECT_MISSING"
+          printf 'v0.0.0\n' > "$PROJECT_MISSING/.nvmrc"
+
+          missing_output="$({
+            fish_eval_i <<EOF
+          nvm use $TEST_NODE_VERSION >/dev/null
+          cd "$PROJECT_MISSING"
+          printf 'current=%s\n' (__nvm_auto_use_current_version)
+          EOF
+          } 2>&1)"
+          assert_contains "$missing_output" "requested Node v0.0.0" \
+            "Missing version should emit a warning"
+          assert_contains "$missing_output" "active version remains $TEST_NODE_VERSION" \
+            "Missing version warning should report the still-active version"
+          assert_contains "$missing_output" "current=$TEST_NODE_VERSION" \
+            "Missing version should keep the current Node version unchanged"
+
+          printf 'Validation passed against latest jorgebucaran/nvm.fish\n'
